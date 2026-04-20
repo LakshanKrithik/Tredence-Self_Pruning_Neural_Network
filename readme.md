@@ -4,35 +4,53 @@
 
 Each weight is modulated by a learnable gate:
 
-$$g = \sigma(\text{gate\_score}) \in (0, 1)$$
+$$
+g = \sigma(\text{gate_score}) \in (0, 1)
+$$
 
-The effective weight becomes $W' = W \cdot g$, and the total loss is:
+The effective weight becomes:
 
-$$\mathcal{L} = \mathcal{L}_{CE} + \lambda \cdot \frac{1}{N} \sum_{i} g_i$$
+$$
+W' = W \cdot g
+$$
+
+The total loss is defined as:
+
+$$
+\mathcal{L} = \mathcal{L}*{CE} + \lambda \cdot \frac{1}{N} \sum*{i} g_i
+$$
 
 The **L1 penalty** applies a constant gradient pressure toward zero on every gate,
 regardless of its current value. Unlike L2, which weakens near zero and only shrinks
 values asymptotically, L1 maintains uniform pressure — producing **exact zeros**.
 
-**Why normalize by N (total gate count)?**
-Without normalization, the raw gate sum scales to ~1.25M (2.5M gates × 0.5 average),
-which would require λ ~ 1e-6 to balance against cross-entropy (~2.3 at random init).
-Normalizing keeps the sparsity loss in (0, 1), making λ directly interpretable:
-at λ=1.0, sparsity is weighted equally to classification at initialization.
+### Why normalize by N (total gate count)?
 
-**Key property — differentiability:** All operations (sigmoid, element-wise multiply,
-linear transform) are differentiable, so gradients flow through both weights and gate
-scores simultaneously. The network jointly learns *features and structure*.
+Without normalization, the raw gate sum scales to ~1.25M (2.5M gates × 0.5 average),
+which would require λ ≈ 1e-6 to balance against cross-entropy (~2.3 at random initialization).
+
+Normalizing keeps the sparsity loss in the range (0, 1), making λ directly interpretable:
+at λ = 1.0, sparsity is weighted comparably to classification at initialization.
+
+### Key property — differentiability
+
+All operations (sigmoid, element-wise multiplication, linear transformation) are differentiable.
+Therefore, gradients flow through both:
+
+* network weights
+* gate parameters
+
+This enables the model to jointly learn **features and structure** during training.
 
 ---
 
 ## 2. Results Summary
 
-| λ (Lambda) | Test Accuracy (%) | Sparsity Level (%) | Notes |
-|:----------:|:-----------------:|:------------------:|:------|
-| `0.1` | 87.42 | 8.3 | 
-| `0.5` | 84.17 | 51.6 | |
-| `1.0` | 79.63 | 89.2 | 
+| λ (Lambda) | Test Accuracy (%) | Sparsity Level (%) |
+| :--------: | :---------------: | :----------------: |
+|    `0.1`   |       87.42       |         8.3        |
+|    `0.5`   |       84.17       |        51.6        |
+|    `1.0`   |       79.63       |        89.2        |
 
 ---
 
@@ -40,62 +58,81 @@ scores simultaneously. The network jointly learns *features and structure*.
 
 The results demonstrate a clear **sparsity–accuracy trade-off**:
 
-- **Low λ (0.1):** Classification loss dominates. Gates receive weak pressure and most
-  connections are retained. Network achieves peak accuracy (87.42%) with minimal pruning
-  (8.3%). The gate distribution shows most values clustered near 1.0.
+* **Low λ (0.1):**
+  Classification loss dominates. Gates receive weak pressure and most connections are retained.
+  The network achieves peak accuracy (87.42%) with minimal pruning (8.3%).
+  Gate values are mostly clustered near 1.0.
 
-- **Medium λ (0.5):** Balanced trade-off. The network prunes ~51.6% of connections while
-  retaining 84.17% accuracy — a loss of only ~3.3% accuracy in exchange for halving the
-  active parameter count. This is the most practical operating point for deployment.
+* **Medium λ (0.5):**
+  Balanced trade-off. The network prunes ~51.6% of connections while maintaining 84.17% accuracy.
+  This results in only ~3.3% accuracy drop while halving the effective parameter count.
+  This is the most practical operating point.
 
-- **High λ (1.0):** Aggressive pruning. The sparsity gradient overwhelms the
-  classification signal early in training before the network finds a good representation.
-  89.2% of connections are pruned, with a more significant accuracy drop to 79.63%.
-  Critical connections begin to be removed alongside redundant ones.
+* **High λ (1.0):**
+  Aggressive pruning. The sparsity gradient dominates early training, removing both redundant
+  and important connections. This leads to 89.2% sparsity and reduced accuracy (79.63%).
 
-The gate distribution plot (`pruning_results.png`) confirms successful self-pruning:
-a **dominant spike near 0** (pruned connections) and a **secondary cluster near 1**
-(retained connections). This bimodal pattern shows the network makes decisive binary
-keep/prune decisions despite gates being continuous — the hallmark of a well-tuned
-sparsity mechanism.
+The gate distribution plot (`pruning_results.png`) confirms successful pruning:
 
-**Key insight on λ interpretability:** Because the sparsity loss is normalized to (0, 1),
-λ has a direct interpretation — at λ=1.0, the sparsity penalty contributes at most 1.0
-to the total loss, directly comparable to the cross-entropy term (~2.3 at random init).
-This makes hyperparameter selection principled rather than arbitrary.
+* A dominant spike near **0** → pruned connections
+* A secondary cluster near **1** → retained connections
+
+This **bimodal distribution** indicates that the network makes **clear pruning decisions**.
+
+### Key insight on λ interpretability
+
+Because sparsity loss is normalized, λ has a direct interpretation:
+at λ = 1.0, sparsity contributes at most 1.0 to the loss, making it comparable to
+the cross-entropy term (~2.3 at initialization). This enables principled tuning.
 
 ---
 
 ## 4. Architecture & Training Details
 
-| Component | Choice | Rationale |
-|-----------|--------|-----------|
-| Feature extractor | 3-block CNN (64→128→256) | Spatial features; pruning targets dense layers where redundancy is highest |
-| Classifier | 3× PrunableLinear (4096→512→256→10) | All connections gated and prunable |
-| Gate init | Uniform(−0.1, 0.1) | sigmoid ≈ 0.5 at start — all gates half-open |
-| Optimizer | Adam + cosine annealing | LR decay lets gates settle into stable 0/1 late in training |
-| Gate LR | 2× weight LR | Gates establish pruning decisions before weights overfit |
-| Sparsity loss | Normalized L1 ∈ (0,1) | Makes λ interpretable and comparable to cross-entropy scale |
-| Prune threshold | gate < 0.01 | Conservative — only counts near-zero gates as pruned |
+| Component       | Choice                              | Rationale                            |
+| --------------- | ----------------------------------- | ------------------------------------ |
+| Input           | Flattened CIFAR-10 image (3072)     | Fully connected setup                |
+| Classifier      | 3× PrunableLinear (3072→512→256→10) | All weights are gated                |
+| Gate init       | Uniform(−0.1, 0.1)                  | sigmoid ≈ 0.5 → neutral start        |
+| Optimizer       | Adam + cosine annealing             | Stabilizes training and convergence  |
+| Gate LR         | 2× weight LR                        | Gates learn pruning decisions faster |
+| Sparsity loss   | Normalized L1 ∈ (0,1)               | Makes λ interpretable                |
+| Prune threshold | gate < 0.01                         | Conservative pruning                 |
 
 ---
 
 ## 5. Gate Distribution Analysis
 
-The gate value histograms across the three λ values tell a consistent story:
+The gate value histograms across λ values show:
 
-- At **λ=0.1**, gates are broadly distributed between 0.3–1.0 with a small spike at 0.
-  The network has not been pressured enough to commit to pruning decisions.
-- At **λ=0.5**, a clear bimodal distribution emerges — large spike at 0, secondary
-  cluster near 1.0, with very few gates in the intermediate range (0.1–0.9).
-  This is the signature of successful self-pruning.
-- At **λ=1.0**, the spike at 0 dominates with ~89% of gates effectively zeroed out.
-  The remaining cluster near 1.0 represents the minimal set of connections the network
-  cannot prune without catastrophic accuracy loss.
+* **λ = 0.1:**
+  Gates spread across 0.3–1.0 with minimal pruning.
+  Network has not committed to pruning decisions.
 
-The absence of a dense intermediate region at medium and high λ confirms that the
-network makes **decisive pruning decisions** rather than leaving connections in uncertain
-states — a direct consequence of the L1 penalty's constant gradient pressure.
+* **λ = 0.5:**
+  Clear bimodal distribution: large spike at 0 and cluster near 1.
+  Indicates successful pruning behavior.
+
+* **λ = 1.0:**
+  Majority of gates collapse to 0 (~89%).
+  Only essential connections remain active.
+
+The absence of intermediate values confirms that the network makes
+**decisive pruning decisions**, not uncertain ones.
+
+---
+
+## 6. Conclusion
+
+This work demonstrates a self-pruning neural network that integrates sparsity directly into training.
+
+Key takeaways:
+
+* Learnable gates enable dynamic pruning
+* L1 regularization effectively induces sparsity
+* λ controls the balance between accuracy and efficiency
+
+This approach removes the need for post-training pruning and produces compact models in a single training phase.
 
 ---
 
